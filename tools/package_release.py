@@ -21,19 +21,17 @@ def main():
     version = manifest["version"]
     assert re.fullmatch(r"\d+(?:\.\d+){0,3}", version), "Invalid extension version"
     assert manifest["manifest_version"] == 3
-    runtime = ["manifest.json", "background.js", "contentScript.js"]
+    runtime = ["manifest.json", "contentScript.js"]
     files = [ROOT / path for path in runtime]
     files += sorted(p for folder in ("popup", "assets") for p in (ROOT / folder).rglob("*") if p.is_file())
     names = {p.relative_to(ROOT).as_posix() for p in files}
     assert all(p.suffix.lower() in {".json", ".js", ".html", ".css", ".png", ".woff2", ".svg"} for p in files)
-    assert manifest["background"]["service_worker"] in names
     assert manifest["action"]["default_popup"] in names
     assert all(path in names for path in manifest["icons"].values())
     assert all(path in names for path in manifest["action"]["default_icon"].values())
-    assert all(path in names for entry in manifest["content_scripts"] for path in entry["js"])
-    bases = [re.search(r'const API_BASE = "([^"]+)"', (ROOT / path).read_text(encoding="utf-8")).group(1)
-             for path in ("background.js", "popup/popup.js")]
-    assert bases[0] == bases[1] and bases[0] + "/*" in manifest["host_permissions"], "API wiring mismatch"
+    popup_script = (ROOT / "popup/popup.js").read_text(encoding="utf-8")
+    api_base = re.search(r'const API_BASE = "([^"]+)"', popup_script).group(1)
+    assert api_base + "/*" in manifest["host_permissions"], "API wiring mismatch"
     assert f"ThreatLens v{version}" in (ROOT / "popup/popup.html").read_text(encoding="utf-8")
     for path in files:
         if path.suffix == ".js":
@@ -48,7 +46,7 @@ def main():
                 assert target.is_relative_to(ROOT) and target.relative_to(ROOT).as_posix() in names, f"Missing packaged asset: {ref}"
     live = None
     if args.check_live:
-        with urllib.request.urlopen(bases[0] + "/health", timeout=20) as response:
+        with urllib.request.urlopen(api_base + "/health", timeout=20) as response:
             live = json.load(response)
         if live.get("extraction_version") != "seller-v2":
             raise SystemExit("Release blocked: deploy the seller-v2 API before uploading the extension.")
@@ -72,7 +70,7 @@ def main():
         assert output.testzip() is None
         assert set(output.namelist()) == names
         assert json.loads(output.read("manifest.json"))["version"] == version
-    report = {"version": version, "api": bases[0], "required_extraction_version": "seller-v2",
+    report = {"version": version, "api": api_base, "required_extraction_version": "seller-v2",
               "required_api_version": version, "production_version": live.get("version") if live else None,
               "production_verified": live is not None, "files": len(files), "bytes": archive.stat().st_size,
               "sha256": hashlib.sha256(archive.read_bytes()).hexdigest(), "archive": archive.name}

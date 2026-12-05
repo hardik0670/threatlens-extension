@@ -603,14 +603,13 @@ function applyAnalysis(data, scannedUrl, options = {}) {
 
   if (data.contact_signals?.uses_ecommerce || data.contact_signals?.scraped === false) {
     sellerInsightsSection.classList.remove("hidden");
-    // Set favicon to scanned website's favicon
-    try {
-      const faviconDomain = new URL(scannedUrl.startsWith("http") ? scannedUrl : "https://" + scannedUrl).hostname;
-      if (sellerFavicon) {
+    if (sellerFavicon && !options.fromCache) {
+      try {
+        const faviconDomain = new URL(scannedUrl).hostname;
         sellerFavicon.src = `https://www.google.com/s2/favicons?sz=32&domain=${faviconDomain}`;
         sellerFavicon.onerror = () => { sellerFavicon.src = "../assets/icons/icon16.png"; };
-      }
-    } catch { if (sellerFavicon) sellerFavicon.src = "../assets/icons/icon16.png"; }
+      } catch { sellerFavicon.src = "../assets/icons/icon16.png"; }
+    }
   } else {
     sellerInsightsSection.classList.add("hidden");
     collapseSellerInsights();
@@ -682,8 +681,13 @@ function getSelectedUrl() {
 async function getTrustSignals(url) {
   if (state.currentTabId == null) return {};
   try {
-    const result = await chrome.runtime.sendMessage({ type: "GET_TRUST_SIGNALS", tabId: state.currentTabId, url });
-    return result && !result.error ? result : {};
+    if (new URL(state.currentTabUrl).origin !== new URL(url).origin) return {};
+    const [injection] = await chrome.scripting.executeScript({
+      target: { tabId: state.currentTabId },
+      func: collectSellerSignals,
+      args: [url],
+    });
+    return injection?.result ?? {};
   } catch { return {}; }
 }
 
@@ -1117,7 +1121,7 @@ async function hydrateCurrentTab() {
   } catch { state.currentTabUrl = ""; }
 }
 
-async function restoreRecentScanForCurrentTab() {
+function restoreRecentScanForCurrentTab() {
   if (!state.currentTabUrl
     || /^(chrome|about|edge|chrome-extension):/i.test(state.currentTabUrl)) return;
 
@@ -1125,18 +1129,10 @@ async function restoreRecentScanForCurrentTab() {
   if (!scanUrl) return;
 
   const cachedEntry = getCachedResponse("/predict", { url: scanUrl });
-  if (!cachedEntry?.data) {
-    try {
-      const entry = await chrome.runtime.sendMessage({ type: "GET_RECENT_SCAN", tabId: state.currentTabId, url: scanUrl });
-      if (entry?.analysis && state.scanRevision === 0) {
-        applyAnalysis(entry.analysis, scanUrl, { fromCache: true, savedAt: entry.savedAt });
-      }
-    } catch { }
-    return;
-  }
+  if (!cachedEntry?.data) return;
 
   urlDisplay.value = presentUrl(state.currentTabUrl);
-  applyAnalysis(cachedEntry.data, cachedEntry.data.url || scanUrl, {
+  applyAnalysis(cachedEntry.data, scanUrl, {
     fromCache: true,
     savedAt: cachedEntry.savedAt,
   });
@@ -1148,7 +1144,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   loadThemePreference();
   setIdle();
   await hydrateCurrentTab();
-  await restoreRecentScanForCurrentTab();
+  restoreRecentScanForCurrentTab();
 
   fullUrlToggle.addEventListener("change", () => {
     updateScanModeLabel();
@@ -1156,7 +1152,6 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (sourceUrl) urlDisplay.value = presentUrl(sourceUrl);
   });
 
-  urlDisplay.addEventListener("keydown", e => { if (e.key === "Enter") runScan(); });
   scanBtn.addEventListener("click", runScan);
   sellerInsightsBtn.addEventListener("click", toggleSellerInsights);
   if (aiSummaryBtn) aiSummaryBtn.addEventListener("click", toggleAiSummary);
@@ -1190,10 +1185,18 @@ document.addEventListener("DOMContentLoaded", async () => {
   // Cursor glow tracking
   const cursorGlow = document.getElementById("cursor-glow");
   const containerEl = document.querySelector(".container");
-  if (cursorGlow && containerEl) {
-    containerEl.addEventListener("mousemove", e => {
-      cursorGlow.style.left = e.clientX + "px";
-      cursorGlow.style.top = e.clientY + "px";
+  if (cursorGlow && containerEl && matchMedia("(hover: hover) and (pointer: fine)").matches) {
+    let frame = null;
+    let x;
+    let y;
+    containerEl.addEventListener("pointermove", event => {
+      x = event.clientX;
+      y = event.clientY;
+      if (frame !== null) return;
+      frame = requestAnimationFrame(() => {
+        cursorGlow.style.transform = `translate(${x}px, ${y}px) translate(-50%, -50%)`;
+        frame = null;
+      });
     });
   }
 });

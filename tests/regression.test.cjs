@@ -6,26 +6,6 @@ const { gunzipSync } = require('node:zlib');
 const { test } = require('node:test');
 const root = path.resolve(__dirname, '..');
 
-function background() {
-  const storage = {};
-  let listener;
-  const context = vm.createContext({
-    URL, Date, AbortSignal, console,
-    chrome: {
-      runtime: { onMessage: { addListener(fn) { listener = fn; } } },
-      tabs: { onRemoved: { addListener() {} }, get: async () => ({ url: 'https://shop.example.com/item' }) },
-      storage: { session: {
-        async get(key) { return { [key]: storage[key] }; },
-        async set(values) { Object.assign(storage, values); },
-        async remove() {},
-      } },
-    },
-    fetch: async () => ({ ok: true, json: async () => ({ threat_score: 0.8, verdict: 'High Risk', fired_rules: [{ rule: 'bad', adjustment: 0.3, reason: 'Danger' }] }) }),
-  });
-  vm.runInContext(fs.readFileSync(path.join(root, 'background.js'), 'utf8'), context);
-  return { context, send: (message, sender = {}) => new Promise(resolve => listener(message, sender, resolve)) };
-}
-
 function popup() {
   const elements = new Map();
   function element(id) {
@@ -33,6 +13,8 @@ function popup() {
       value: '', checked: false, style: {}, dataset: {}, textContent: '', innerHTML: '',
       classList: { contains: () => true, add() {}, remove() {} },
       children: [], tagName: '',
+      listeners: {},
+      addEventListener(event, listener) { this.listeners[event] = listener; },
       querySelector(selector) { return selector === '.seller-actions' ? element(`actions-${id}`) : null; }, querySelectorAll() { return []; },
       getAttribute() { return '42'; }, setAttribute() {}, appendChild(child) { this.children.push(child); },
     });
@@ -41,12 +23,14 @@ function popup() {
   const context = vm.createContext({
     URL, AbortSignal, console, Date, setInterval, clearInterval, setTimeout, clearTimeout,
     requestAnimationFrame: fn => fn(),
-    document: { getElementById: element, addEventListener() {}, createElement(tagName) {
+    document: { body: { dataset: {} }, listeners: {}, getElementById: element, querySelector: () => null,
+      addEventListener(event, listener) { this.listeners[event] = listener; }, createElement(tagName) {
       return Object.assign(element(Math.random()), { tagName });
     } },
     localStorage: { getItem: () => null, setItem() {} },
     chrome: { runtime: { sendMessage: async () => ({}) } },
   });
+  vm.runInContext(fs.readFileSync(path.join(root, 'contentScript.js'), 'utf8'), context);
   vm.runInContext(fs.readFileSync(path.join(root, 'popup/popup.js'), 'utf8'), context);
   return { context, element };
 }
@@ -109,7 +93,7 @@ test('oversized browser policy blocks explicitly mark evidence incomplete', () =
     document: {title:'Refund policy', readyState:'loading', body:{},
       querySelectorAll: () => [], querySelector: () => ({querySelectorAll: () => [longBlock]})}});
   vm.runInContext(fs.readFileSync(path.join(root, 'contentScript.js'), 'utf8'), context);
-  assert.equal(vm.runInContext('collectSellerSignals().evidenceTruncated', context), true);
+  assert.equal(context.collectSellerSignals('https://store.example').evidenceTruncated, true);
 });
 
 test('limited public evidence shows neither a safety score nor a safe label', () => {
@@ -141,30 +125,49 @@ test('captured live Seller Insights render the verdict, contact actions and poli
   }
 });
 
-test('page signals cannot leak across tabs, origins, or full URLs', async () => {
-  const { send } = background();
-  await send({ type: 'TRUST_SIGNALS', data: { hasContact: true } }, { tab: { id: 1 }, frameId: 0, url: 'https://shop.example.com/item' });
-  assert.equal((await send({ type: 'GET_TRUST_SIGNALS', tabId: 1, url: 'https://shop.example.com' })).hasContact, true);
-  assert.equal((await send({ type: 'GET_TRUST_SIGNALS', tabId: 2, url: 'https://shop.example.com' })).hasContact, undefined);
-  assert.equal((await send({ type: 'GET_TRUST_SIGNALS', tabId: 1, url: 'https://attacker.com' })).hasContact, undefined);
-  assert.equal((await send({ type: 'GET_TRUST_SIGNALS', tabId: 1, url: 'https://shop.example.com/other' })).hasContact, undefined);
+test('page collection checks the origin and full URL before reading the DOM', () => {
+  const location = { href: 'https://shop.example.com/item?sku=1#details' };
+  let pageReads = 0;
+  const context = vm.createContext({
+    URL, location,
+    document: { title: 'Product', querySelectorAll() { pageReads++; return []; } },
+  });
+  vm.runInContext(fs.readFileSync(path.join(root, 'contentScript.js'), 'utf8'), context);
+
+  for (const url of ['https://other.example.com', 'https://shop.example.com/other', 'https://shop.example.com/item?sku=2', 'https://shop.example.com/']) {
+    assert.deepEqual(Object.keys(context.collectSellerSignals(url)), []);
+  }
+  assert.equal(pageReads, 0);
+  assert.equal(context.collectSellerSignals('https://shop.example.com').sourceUrl, 'https://shop.example.com/item');
+  assert.equal(context.collectSellerSignals('https://shop.example.com/item?sku=1').sourceUrl, 'https://shop.example.com/item');
 });
 
-test('legacy analysis maps the current API response', async () => {
-  const { context } = background();
-  const result = await vm.runInContext('analyzeWithAPI({ url: "https://example.com", domain: "example.com" })', context);
-  assert.equal(result.score, 20);
-  assert.equal(result.level, 'High Risk');
-  assert.equal(result.levelClass, 'high');
-  assert.equal(result.flags[0].detail, 'Danger');
-});
-
-test('background scan replies and retains a result for the popup', async () => {
-  const { send } = background();
-  const result = await send({ type: 'SCAN_URL', signals: { hasContact: true } }, { tab: { id: 1 }, frameId: 0, url: 'https://shop.example.com/item' });
-  assert.equal(result.threat_score, 0.8);
-  const cached = await send({ type: 'GET_RECENT_SCAN', tabId: 1, url: 'https://shop.example.com' });
-  assert.equal(cached.analysis.threat_score, 0.8);
+test('the popup waits for the scan button and Seller Insights waits for its own click', async () => {
+  const { context, element } = popup();
+  const activity = [];
+  context.chrome.runtime.getManifest = () => ({ version: '1.3.8' });
+  context.chrome.tabs = { query: async () => [{ id: 7, url: 'https://shop.example.com/item' }] };
+  context.chrome.scripting = { async executeScript({ target, func, args }) {
+    assert.equal(target.tabId, 7);
+    assert.equal(func, context.collectSellerSignals);
+    assert.equal(args[0], 'https://shop.example.com');
+    activity.push('collect');
+    return [{ result: { sourceUrl: 'https://shop.example.com/item' } }];
+  } };
+  context.fetch = async (url, { body }) => {
+    const endpoint = new URL(url).pathname;
+    activity.push(endpoint);
+    assert.equal(JSON.parse(body).signals.sourceUrl, 'https://shop.example.com/item');
+    const analysis = { threat_score: 0.2, contact_signals: { uses_ecommerce: true }, extraction_version: 'seller-v2' };
+    return { ok: true, json: async () => endpoint === '/predict' ? analysis : { analysis } };
+  };
+  await context.document.listeners.DOMContentLoaded();
+  assert.deepEqual(activity, []);
+  assert.equal(element('url-display').listeners.keydown, undefined);
+  await element('scan-btn').listeners.click();
+  assert.deepEqual(activity, ['collect', '/predict']);
+  await element('seller-insights-btn').listeners.click();
+  assert.deepEqual(activity, ['collect', '/predict', 'collect', '/seller-insights']);
 });
 
 test('seller and AI network errors render without secondary ReferenceErrors', async () => {
@@ -299,13 +302,17 @@ test('seller requests reject an incompatible backend instead of showing old scra
   assert.equal(response.analysis.extraction_version, 'seller-v2');
 });
 
-test('release version and production API permissions match the popup and worker', () => {
+test('manifest limits page access to the active tab and packages the on-demand collector', () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'manifest.json'), 'utf8'));
   const html = fs.readFileSync(path.join(root, 'popup/popup.html'), 'utf8');
   assert.ok(html.includes(`ThreatLens v${manifest.version}`));
-  const endpoints = ['background.js', 'popup/popup.js'].map(file => fs.readFileSync(path.join(root, file), 'utf8').match(/const API_BASE = "([^"]+)"/)[1]);
-  assert.equal(endpoints[0], endpoints[1]);
-  assert.ok(manifest.host_permissions.includes(`${endpoints[0]}/*`));
+  assert.ok(html.includes('src="../contentScript.js"'));
+  assert.deepEqual(manifest.permissions, ['activeTab', 'scripting']);
+  assert.equal(manifest.content_scripts, undefined);
+  assert.equal(manifest.background, undefined);
+  const script = fs.readFileSync(path.join(root, 'popup/popup.js'), 'utf8');
+  const apiBase = script.match(/const API_BASE = "([^"]+)"/)[1];
+  assert.deepEqual(manifest.host_permissions, [`${apiBase}/*`]);
 });
 
 test('same number merges roles and channels while retaining both actions and distinct numbers', () => {
